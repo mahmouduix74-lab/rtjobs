@@ -149,7 +149,7 @@ def verify(directory):
     conn.commit()
     conn.close()
     db.init_db()
-    db.init_db()
+    db.init_db(force=True)  # a second full run (next release) must change nothing
     with db.get_db() as conn:
         assert conn.execute("SELECT description,notified FROM jobs WHERE external_id='old'").fetchone()[:] == ("keep me", 1)
         assert conn.execute("SELECT count(*) FROM job_enrichments").fetchone()[0] == 0
@@ -592,7 +592,7 @@ def verify(directory):
     from core import board_budget
     class Slow(Probe):
         def scrape(self, cdp, record):
-            time.sleep(2)
+            time.sleep(5)  # stopped by the 1 s budget long before this ends
             return 0
     class Patient(Probe):
         def scrape(self, cdp, record):
@@ -604,7 +604,9 @@ def verify(directory):
             patch.object(board_base, "BOARD_TIME_BUDGET_SECONDS", 1), \
             patch.object(tg, "notify_failure", return_value=True) as alert:
         started = time.monotonic()
-        assert Slow(None).run() == 0 and time.monotonic() - started < 1.8
+        # < 4 s, not < 1.8: the run's own SQLite writes took over 0.8 s on the
+        # production PC's HDD (deploy gate 2026-12-06); stopping is what matters.
+        assert Slow(None).run() == 0 and time.monotonic() - started < 4
         assert last_run()[0] == "timeout" and alert.call_count == 0
         assert Slow(None).run() == 0 and alert.call_count == 1 and "time budget" in alert.call_args.args[1]
         assert Slow(None).run() == 0 and alert.call_count == 1
@@ -671,6 +673,8 @@ def verify(directory):
     verify_person_wait()
     verify_browser_launch()
     verify_reposts()
+    verify_indeed_code_relay()
+    verify_db_lock_waits()
     verify_direct_search()
     verify_cloudflare_fast_path()
     verify_clean_quit()
@@ -792,6 +796,167 @@ def verify_reposts():
     next_at = indeed_login._next_attempt()
     assert len(next_at) == 5 and next_at[2] == ":" and next_at.replace(":", "").isdigit(), next_at
     print("PASS reposts: fresh listing of a known ID recorded, re-sent after the cooldown (classified first), tagged; all boards report listing times")
+
+
+def verify_db_lock_waits():
+    """Another process holding the write lock never crashes a worker (2026-12-06:
+    20 restarts in 9 h): a start with unchanged code takes no write lock, a heartbeat
+    is skipped, a sent job's mark waits, and the worker loops retry next round."""
+    import threading
+    from types import SimpleNamespace
+    from core import db, delivery_worker, enrichment_worker, pipeline_monitor
+
+    db.init_db(force=True)
+    with db.get_db() as conn:
+        mark = json.loads(conn.execute("SELECT value FROM pipeline_state WHERE name='schema'").fetchone()[0])
+    assert mark == {"fingerprint": db._FINGERPRINT}
+    db.save_jobs([{"source": "test", "external_id": "lock-wait", "title": "Lock wait", "extra": {}}], enqueue=False)
+    with db.get_db() as conn:
+        job_id = conn.execute("SELECT id FROM jobs WHERE external_id='lock-wait'").fetchone()[0]
+    locked = sqlite3.OperationalError("database is locked")
+    holder = sqlite3.connect(db.DB_PATH, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with patch.object(db, "DB_BUSY_TIMEOUT_SECONDS", 0.2), patch.object(db, "_LOCK_RETRY_SECONDS", 0.05):
+            db.init_db()  # unchanged code: reads the fingerprint only
+
+            def full_step_waits(**kwargs):
+                try:
+                    db.init_db(**kwargs)
+                except sqlite3.OperationalError as exc:
+                    return db.is_lock_error(exc)
+                return False
+            assert full_step_waits(force=True)
+            with patch.object(db, "_FINGERPRINT", "new-release"):
+                assert full_step_waits()  # a changed core/db.py runs the full step
+            db.touch_worker("delivery", "idle")  # skipped, not raised
+            marker = threading.Thread(target=db.mark_notified, args=(job_id,))
+            marker.start()
+            marker.join(0.6)
+            assert marker.is_alive(), "a sent job's mark must keep waiting while the lock is held"
+            holder.execute("ROLLBACK")
+            marker.join(10)
+            assert not marker.is_alive()
+    finally:
+        if holder.in_transaction:
+            holder.execute("ROLLBACK")
+        holder.close()
+    with db.get_db() as conn:
+        assert conn.execute("SELECT notified FROM jobs WHERE id=?", (job_id,)).fetchone()[0] == 1
+    try:
+        with patch.object(db, "set_pipeline_state", side_effect=sqlite3.OperationalError("no such table: x")):
+            db.touch_worker("delivery", "idle")
+        raise AssertionError("only lock waits are skipped")
+    except sqlite3.OperationalError:
+        pass
+
+    wake = SimpleNamespace(clear=lambda: None, wait=lambda *_: None)
+    with patch.object(delivery_worker, "deliver_once", side_effect=locked):
+        delivery_worker.run_worker(threading.Event(), wake, once=True)
+    with patch.object(db, "pending_enrichment_batch", side_effect=locked):
+        enrichment_worker.run_worker(None, threading.Event(), wake, once=True)
+    with patch.object(pipeline_monitor, "monitor_once", side_effect=locked), \
+            patch.object(sys, "argv", ["pipeline_monitor", "--once"]):
+        assert pipeline_monitor.main() == 0
+    with patch.object(delivery_worker, "deliver_once", side_effect=sqlite3.OperationalError("disk I/O error")):
+        try:
+            delivery_worker.run_worker(threading.Event(), wake, once=True)
+            raise AssertionError("other database errors must still stop the worker")
+        except sqlite3.OperationalError:
+            pass
+    print("PASS lock waits: unchanged code takes no write lock, heartbeat skipped, sent mark waits, loops retry")
+
+    # A worker's idle connection keeps the WAL: without one, the last close
+    # checkpoints everything and deletes the -wal/-shm files (recreated on the
+    # next open). It holds no transaction: writers and a full checkpoint still work.
+    path = str(Path(db.DB_PATH).with_name("kept-open.db"))
+    def write_and_close():
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS t (x)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+        conn.close()
+    write_and_close()
+    assert not Path(path + "-wal").exists(), "the last close deletes the WAL"
+    with db.kept_open(path) as keeper:
+        write_and_close()
+        assert Path(path + "-wal").exists() and not keeper.in_transaction
+        other = sqlite3.connect(path, timeout=0.2)
+        assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "checkpoint not blocked"
+        other.close()
+    assert not Path(path + "-wal").exists()
+    print("PASS kept-open connection: the WAL stays while a worker runs; no transaction, checkpoints proceed")
+
+
+def verify_indeed_code_relay():
+    """Automatic Indeed code via the mailbox relay: used first, Telegram only as
+    the fallback (with the relay's reason in the prompt); a refusal stops at once."""
+    from boards.indeed import code_relay
+    from boards.indeed import login as indeed_login
+
+    class Resp:
+        def __init__(self, body=None, status=200):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            if self._body is None:
+                raise ValueError("not JSON")
+            return self._body
+
+    post = "boards.indeed.code_relay.requests.post"
+    # Not configured: no call at all, and the login goes straight to Telegram.
+    with patch.object(code_relay, "INDEED_CODE_RELAY_URL", ""), \
+            patch(post, side_effect=AssertionError("no relay call when unconfigured")):
+        assert not code_relay.enabled() and code_relay.wait_for_code(1000) == ("", "")
+    with patch.object(code_relay, "INDEED_CODE_RELAY_URL", "https://relay.invalid/exec"), \
+            patch.object(code_relay, "INDEED_CODE_RELAY_SECRET", "s" * 64), \
+            patch.object(code_relay, "INDEED_CODE_RELAY_WAIT_SECONDS", 30), \
+            patch.object(code_relay, "_POLL_SECONDS", 0):
+        with patch(post, side_effect=[Resp({"ok": True, "code": None}),
+                                      Resp({"ok": True, "code": "123456", "received": 1})]) as call:
+            assert code_relay.wait_for_code(1000) == ("123456", "")
+            assert call.call_args.kwargs["json"] == {"secret": "s" * 64, "since": 1000}
+        with patch(post, return_value=Resp({"ok": False})) as call:  # wrong secret: no retries
+            code, why = code_relay.wait_for_code(1000)
+            assert code == "" and "refused" in why and call.call_count == 1, (why, call.call_count)
+        with patch(post, return_value=Resp(None)):  # a Google sign-in page instead of JSON
+            assert "not JSON" in code_relay.wait_for_code(1000)[1]
+        with patch(post, return_value=Resp({"ok": True, "code": "12345"})):
+            assert "unexpected" in code_relay.wait_for_code(1000)[1]
+        with patch(post, side_effect=code_relay.requests.ConnectionError("down")) as call:
+            code, why = code_relay.wait_for_code(1000)
+            assert code == "" and "ConnectionError" in why and call.call_count == 3, (why, call.call_count)
+        with patch(post, return_value=Resp({"ok": True, "code": None})), \
+                patch.object(code_relay, "INDEED_CODE_RELAY_WAIT_SECONDS", 0):
+            assert code_relay.wait_for_code(1000)[1] == "no code email reached the mailbox relay within 0s"
+        assert code_relay.wait_for_code(1000, still_waiting=lambda: False) == ("", "the code field vanished")
+
+        page = MagicMock()
+        with patch.object(code_relay, "wait_for_code", return_value=("654321", "")), \
+                patch.object(indeed_login, "_alert_for_code",
+                             side_effect=AssertionError("no Telegram prompt when the relay found the code")):
+            assert indeed_login._obtain_code(page, "#code", 1000, "bot-detection-anonymous") == "654321"
+        miss = "the mailbox relay failed: refused (wrong secret or old deployment?)"
+        with patch.object(code_relay, "wait_for_code", return_value=("", miss)), \
+                patch.object(indeed_login, "_alert_for_code", return_value=(7, 42)) as alert, \
+                patch.object(indeed_login, "_wait_for_code", return_value="111222") as telegram_wait:
+            assert indeed_login._obtain_code(page, "#code", 1000, "") == "111222"
+            assert alert.call_args.args == ("", miss) and telegram_wait.call_args.args[2:] == (7, 42)
+    with patch.object(indeed_login.telegram, "latest_update_id", return_value=7), \
+            patch.object(indeed_login.telegram, "get_bot_username", return_value="bot"), \
+            patch.object(indeed_login.telegram, "send_login_prompt", return_value=42) as prompt:
+        indeed_login._alert_for_code("", "no code email reached the mailbox relay within 120s")
+        assert prompt.call_args.args[1].endswith(
+            "\n\nAutomatic code: no code email reached the mailbox relay within 120s."), prompt.call_args.args[1]
+        indeed_login._alert_for_code("")
+        assert "Automatic code" not in prompt.call_args.args[1]
+    indeed_login.clear_episode_flags()
+    # The relay itself must stay strict: only Indeed's sign-in sender and wording.
+    relay = (ROOT / "scripts/indeed_code_relay/Code.gs").read_text()
+    assert "const SENDER = 'login@indeed.com';" in relay
+    assert '"https://www.googleapis.com/auth/gmail.readonly"' in (ROOT / "scripts/indeed_code_relay/appsscript.json").read_text()
+    print("PASS Indeed code relay: code read from the mailbox first, Telegram only as fallback with the reason")
 
 
 def verify_browser_launch():
