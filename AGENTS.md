@@ -77,14 +77,18 @@ description, link, extra(dict), scraped_at`.
    (`core/browser.py:launch_cdp_chrome`) with `--remote-debugging-port` —
    never let scrapling launch it: playwright forces
    `--remote-debugging-pipe`, which DISABLES the HTTP DevTools endpoint
-   (localhost:9222 would serve nothing). Boards pass `cdp_url=` to every
-   session, and `install_cdp_default_context_patch()` replaces the cdp
-   branch of scrapling's `start()` to reuse `browser.contexts[0]` —
-   scrapling's own path calls `new_context()`, which is isolated from the
-   profile's cookies (would silently drop the LinkedIn session / Wuzzuf
-   cf_clearance every run). CAREFUL: after a `new_context()` call the
-   contexts list is reordered and index 0 becomes the ISOLATED one — grab
-   contexts[0] straight after `connect_over_cdp`. The container needs
+   (localhost:9222 would serve nothing). Boards build EVERY session with
+   `core.browser.cdp_session` / `async_cdp_session` = scrapling 0.5's
+   `RemoteSession(cdp_url, new_context=False)`, which borrows
+   `browser.contexts[0]` and applies no context options. Never
+   `new_context=True`: a new context is isolated from the profile's cookies
+   (would silently drop the LinkedIn session / Wuzzuf cf_clearance every
+   run). (On scrapling 0.4.15, until 2026-12-11,
+   `install_cdp_default_context_patch()` replaced scrapling's `start()` for
+   this.) Scrapling 0.5 drives Chrome through PATCHRIGHT: `page.evaluate`
+   runs in an isolated world by default (the page's own JS globals are
+   invisible there; DOM, cookies and `fetch` with the page's origin work —
+   LinkedIn's API calls verified on profile copies). The container needs
    `network_mode: host` because Chrome binds CDP to loopback and
    docker-proxy can't forward to a container-loopback listener.
 3. **Wuzzuf data comes from the SSR blob**, not just the DOM:
@@ -285,7 +289,11 @@ INDEED.md "Automatic sign-in code")), `HEADLESS`,
 (default false until a supervised live run), `NAUKRIGULF_SEARCH_URL`.
 
 ## Current state / how things were last verified
-- Runtime pins updated 2026-10-04: Scrapling 0.4.15, Playwright/Patchright 1.63.0.
+- Runtime pins updated 2026-12-11: Scrapling 0.5.3 (Patchright 1.64.4 drives
+  Chrome; Playwright 1.66.0 is only scrapling's dependency), Chrome 159, Python
+  3.14.11, every package at its newest release (requirements.lock). Each board ran
+  once on profile copies with the candidate before the deploy (docs/DEPLOYMENT.md).
+  Earlier: 2026-10-04 Scrapling 0.4.15, Playwright/Patchright 1.63.0.
   Scrapling now reuses tabs: keep page setup idempotent and diagnostics bounded.
   Sync/async CDP default-context cookies and live samples from all three boards
   passed upgrade checks. Upstream caps repeated Cloudflare solve attempts at
@@ -310,7 +318,8 @@ INDEED.md "Automatic sign-in code")), `HEADLESS`,
 - Indeed: single sort=date search page (~15 jobs, no pagination — login-gated),
   JSON blobs only (no CSS selectors): `window.mosaic.providerData["mosaic-provider-jobcards"]`
   for cards + follow-up `/viewjob?jk=` fetch per NEW jobkey for the description
-  (`window._rootProps.preloadedVJData` on current standalone pages; older
+  (since 2026-12 JSON-LD, the page's own URL naming the job; Oct 2026
+  `window._rootProps.preloadedVJData`; older
   `window._initialData` -> `hostQueryExecutionResult.data.jobData.results[0].job` —
   NOTE the search page's two-pane blob uses the `autoOpenTwoPaneViewjobResponse.body.`
   prefix instead; ld+json is the fallback). `pubDate` is normalized to midnight —
@@ -321,7 +330,7 @@ INDEED.md "Automatic sign-in code")), `HEADLESS`,
   400 trap and the post-submit OAuth wait).
 - LinkedIn: API window (Gotchas #13) live since 2026-10-24 08:12 (staging on
   copies first, 10/10 cycles ok); `posted_at` = listedAt in host local time.
-- Docker: python:3.13-slim + real Chrome + xvfb-run, `init: true`,
+- Docker: python:3.14-slim + real Chrome (base image, `scripts/build_chrome_base.sh`) + Xvfb, `init: true`,
   `network_mode: host` on the scraper; volumes `chrome_profile`,
   `wuzzuf_profile`, `scraper_data`; `./markup` bind-mounted to
   `/data/markup`.
@@ -333,6 +342,27 @@ The scripts copy `markup/` (minus snapshots) into their temp dir: the real
 write evidence there.
 It uses temporary SQLite files, dummy credentials and mocked HTTP; intentional
 broken-markup cases must alert for all three boards without sending real messages.
+
+Timing (2026-12-11): tests wait on EVENTS, not on the clock. The real-time
+checks (`Slow` budget, `verify_person_wait`, wakeup IPC) failed the gate on the
+PC's busy HDD with no bug (2026-12-06, twice; a SIGTERM timer fired before the
+Indeed child had started). Now: a stuck step's stop is timed inside the step,
+the person-wait child holds its pause until the test releases it, signals go
+out once the child is seen waiting, and upper bounds are generous (an event
+that should arrive at once gets 20-30 s; a passing run is no slower). The gate
+runs the suite with `/tmp` on tmpfs (`deploy.sh`, `exec` needed: a test runs a
+fake chrome from there): the gate tests the code, not the disk. Keep new tests
+that way: never assert "finished within N s" where N is close to the work.
+
+Fixtures, current and old: `markup/<site>/current_*` (+ markup/current_fixtures.json,
+the capture date) come from today's pages via `scripts/capture_fixtures.sh` on
+the production host (each spider once, on profile COPIES, no sign-in, no
+Telegram, raw pages kept private) and `scripts/capture_fixtures.py build|check`
+(trimmed to the keys each parser names, values exact; `check` proves the trimmed
+files parse exactly like the raw pages). `verify_current_fixtures` parses them.
+The older fixtures stay as regression cases for formats the parsers still
+accept. Refresh every few months, or when a board's health check fires on a
+page change (the new capture then shows exactly what changed).
 
 ```python
 # fixtures: markup/wuzzuf/wazzuf_guide.txt (public card DOM and SSR fields),
@@ -418,6 +448,12 @@ Set dummy env before importing config in test scripts:
   is replaced in one step (temp file + `os.replace`, 2026-10-24): a truncating
   write let the parent read `{}` at the end of a person wait, count the whole
   wait as active time and kill the board right after the solve.
+- Chrome gets `CHROME_START_TIMEOUT_SECONDS` (60, was 30 until 2026-12-11) to open
+  its DevTools endpoint, BEFORE the budget starts; past it the run fails "Chrome
+  CDP endpoint never came up". On the PC's shared HDD a third of cycles start
+  Chrome slowly (all boards at once, many 20-30 s); with 30 s, 22 runs failed on
+  2026-12-11. The parent's outside kill limit (`main._child_limit`) is budget +
+  start limit + 60 s grace, so a slow start never eats the grace.
 - A wait for a PERSON never holds the cycle (branch `reliability/person-wait`,
   2026-10-10, live 2026-10-24; the night of Oct 9-10 twelve 10-min Indeed code waits froze every
   board for 130 min). The parent sees `paused_since` in the child's budget file
@@ -458,7 +494,8 @@ port and logins disabled — never the production profile directly.
   Oct 22 14:57 Cairo, solves 3-8s since; the cap guards a return). The real solver now runs
   against `core.browser._SolverView`, which caps that wait at
   `_CF_CLICK_IDLE_MS` (10s); the solver's own 10s clear-poll and retry follow
-  unchanged. Same bug in scrapling 0.5 (upstream #524): keep the cap there.
+  unchanged. Still uncapped in scrapling 0.5.3 although upstream #524 was closed
+  (the interactive click path calls `_wait_for_networkidle(page)`): keep the cap.
 - (Superseded 2026-10-24 by the API window, Gotchas #13:) LinkedIn scrolled
   once to start the list load and read listing times from the page's own
   job-cards API response. Indeed polls for its jobcards blob instead of a
@@ -568,14 +605,10 @@ port and logins disabled — never the production profile directly.
 - An alert path that does not need the SQLite database: on 2026-11-25 the
   monitor crashed on the same unreadable DB, and the outage went unnoticed for
   ~10.5 h until the user saw it.
-- Indeed detail pages sometimes serve "Sign In | Indeed Accounts" instead of the
-  job (snapshot kind `detail_no_desc`); the job keeps its search snippet
-  (`detail_status: unavailable`). Laptop Nov 1-25: 38 of 828 jobs (4.6%), mostly
-  evenings; the PC's first evening: 7 of 26. Watch the rate; a fix belongs in
-  how the board treats that page (retry it later / run the login check), not
-  in the host.
-- The gate's real-time tests (`Slow` budget check, `verify_person_wait`) flaked
-  on the PC's busy HDD (2026-12-06); `Slow` was loosened, person_wait not yet.
+- Indeed job pages sent to sign-in (13% of Indeed jobs Dec 6-10 saved with only
+  their snippet): FIXED 2026-12-11, branch `indeed/job-page-signin` (INDEED.md
+  "Job pages sent to sign-in"): the board signs in from such a page and reads
+  them. Watch `detail_status: unavailable` per day after the deploy.
 - After `2c4a132` single small commits still hold the write lock up to ~6 s
   (boards) and 25 s (monitor, once) while the disk flushes (synchronous=FULL:
   one fsync per commit). The monitor commits each of its ~20 checks separately
@@ -611,7 +644,7 @@ port and logins disabled — never the production profile directly.
   DONE (`a89c078`, live 2026-10-24 16:44; Gotchas #13a): such gaps no longer
   alert, and one relevance-order page looks for the job. Check its `probe` field in the
   job_list latency rows: `found` non-empty = jobs the date order hid, now saved.
-- Host Chrome (154) vs container Chrome (151): the hosted DevTools frontend can
+- Host Chrome vs container Chrome (159 since 2026-12-11): the hosted DevTools frontend can
   mismatch; use the URL printed by scripts/inspect_chrome.py.
 
 ## Enrichment and parser alerts (2026-10-03)
@@ -758,6 +791,26 @@ port and logins disabled — never the production profile directly.
   `production-2c4a132-20261206-1341`, rollback `rollback-20261206-1341` = ec823a7):
   database lock waits never crash a worker (section below). Gate and both
   watched cycles passed on the first run.
+- 2026-12-11 03:58 Cairo: main `314fe99` deployed (image
+  `production-314fe99-20261211-0356`, rollback `rollback-20261211-0356` = 2c4a132):
+  tests wait on events + gate on tmpfs ("Offline testing"), fresh `current_*`
+  fixtures, Indeed sign-in refusal as a run-health check (PR #3, INDEED.md). Gate
+  (51 checks, 2 min on the HDD) and both watched cycles passed on the first run.
+- 2026-12-11 14:46 Cairo: main `b439261` deployed (image
+  `production-b439261-20261211-1441`, rollback `rollback-20261211-1441` = 314fe99):
+  Indeed job pages sent to sign-in are read after signing in; job-page identity
+  from the page's own URL (INDEED.md). Gate and both watched cycles passed first run.
+- 2026-12-11 16:27 Cairo: main `a3e9708` deployed (image
+  `production-a3e9708-20261211-1623`, rollback `rollback-20261211-1623` = b439261):
+  Chrome 151 -> 159.0.8154.58, Python 3.13 -> 3.14.11 (= the dev venv),
+  scrapling[fetchers] (68 -> 26 packages). Tested first on profile copies (all four
+  boards, live sites). A rollback to Chrome 151 must restore the profiles from
+  `~/rtjobs-profile-backup-chrome151-20261211-1622` (docs/DEPLOYMENT.md).
+- 2026-12-11 20:37 Cairo: main `8fa4842` deployed (image
+  `production-8fa4842-20261211-2035`, rollback `rollback-20261211-2035` = a3e9708, same
+  Chrome 159: no profile restore): scrapling 0.5.3 (patchright 1.64.4; RemoteSession
+  default context replaces our start() patch, Gotchas #2), newest packages, Chrome
+  start limit 30 -> 60 s. Tested first on profile copies (all four boards, live sites).
 
 ## Database lock waits (2026-12-06, `6153060`, live 13:47 Cairo)
 - Symptom: workers crashed on `sqlite3.OperationalError: database is locked` and

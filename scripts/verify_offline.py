@@ -218,6 +218,7 @@ def verify(directory):
     pending = copy.deepcopy(cards[0])
     fake_spider = SimpleNamespace(_pending={pending["external_id"]: pending}, _logged_out=False,
         _blocked=False, _queued={pending["external_id"]}, health=ScrapeHealth("indeed"),
+        _signin_jobs={}, signin_url="",
         start=lambda: SimpleNamespace(items=[], stats=SimpleNamespace(elapsed_seconds=0)))
     fake_spider.health.check("search_fetch", True)
     with patch.object(indeed, "IndeedJobSpider", return_value=fake_spider), patch.object(telegram, "notify_failure", return_value=True) as alert:
@@ -226,7 +227,40 @@ def verify(directory):
         indeed.scrape({}, "unused")
         assert alert.call_count == 1 and "detail_fetch" in alert.call_args.args[1]
     assert len(recovered) == 1 and recovered[0]["extra"]["detail_status"] == "fetch_failed"
-    print("PASS Indeed old/current layouts, salary/types, snippet flags, failed-detail recovery")
+
+    # A job page sent to Indeed's sign-in is held (not saved, not a parse
+    # failure) and the rest of the run goes on; scrape() keeps its card or
+    # hands it to the board for a sign-in.
+    class SigninPage:
+        url = ("https://secure.indeed.com/auth?hl=en_US&service=my&co=US&continue2="
+               "https%3A%2F%2Feg.indeed.com%2Fviewjob%3Fjk%3Dabc&from=bot-detection-anonymous")
+        async def content(self): raise AssertionError("a sign-in page is not read as a job page")
+    held_card = copy.deepcopy(cards[1])
+    key = held_card["external_id"]
+    stored = []
+    spider_state = SimpleNamespace(_pending={key: held_card}, _signin_jobs={}, signin_url="", _detail_jobs={},
+                                   health=ScrapeHealth("indeed"), on_job=stored.append)
+    asyncio.run(indeed.IndeedJobSpider.scan_detail_page(spider_state, SigninPage(), key=key))
+    assert spider_state._signin_jobs == {key: held_card} and not spider_state._pending and not stored
+    assert spider_state.signin_url == f"https://eg.indeed.com/viewjob?jk={key}" and not spider_state.health.checks
+    for keep in (False, True):
+        card = copy.deepcopy(held_card)
+        fake_spider = SimpleNamespace(_pending={}, _logged_out=False, _blocked=False, _queued={key},
+            health=ScrapeHealth("indeed"), _signin_jobs={key: card}, signin_url=f"https://eg.indeed.com/viewjob?jk={key}",
+            start=lambda: SimpleNamespace(items=[], stats=SimpleNamespace(elapsed_seconds=0)))
+        fake_spider.health.check("search_fetch", True)
+        with patch.object(indeed, "IndeedJobSpider", return_value=fake_spider), \
+                patch.object(telegram, "notify_failure", return_value=True):
+            result = indeed.scrape({}, "unused", keep_signin_cards=keep)
+        if keep:
+            assert [job["extra"]["detail_status"] for job in result["items"]] == ["unavailable"]
+            assert not result["signin_jobs"] and result["signin_url"] == ""
+            assert not fake_spider.health.checks["detail_description"]["good"]
+        else:
+            assert not result["items"] and result["signin_jobs"] == [card] and "detail_description" not in fake_spider.health.checks
+            assert result["signin_url"].endswith(key) and "detail_status" not in card["extra"]
+    print("PASS Indeed old/current layouts, salary/types, snippet flags, failed-detail recovery, "
+          "job pages sent to sign-in held for the board")
 
     verify_linkedin_api_parsing()
 
@@ -590,27 +624,42 @@ def verify(directory):
     # Time budget: a stuck board is stopped (timeout, one alert); waits for a
     # person run inside paused() and never count.
     from core import board_budget
+    # Timing is measured inside the stuck step only: the run's own SQLite
+    # writes took over 0.8 s on the production PC's busy HDD (deploy gate
+    # 2026-12-06) and must not decide the result. A 30 s sleep stopped well
+    # before its end proves the budget works; the margin is generous.
+    stopped_after = []
     class Slow(Probe):
         def scrape(self, cdp, record):
-            time.sleep(5)  # stopped by the 1 s budget long before this ends
+            began = time.monotonic()
+            try:
+                time.sleep(30)
+            finally:
+                stopped_after.append(time.monotonic() - began)
             return 0
+    # The pause logic itself, without any database write in the way: a wait
+    # inside paused() longer than the whole budget never trips it, and the
+    # clock runs again afterwards.
+    with board_budget.time_budget(1):
+        with board_budget.paused():
+            assert signal.getitimer(signal.ITIMER_REAL)[0] == 0, "the clock stops while waiting for a person"
+            time.sleep(1.2)
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0, "the clock runs again after the wait"
     class Patient(Probe):
         def scrape(self, cdp, record):
             with board_budget.paused():
-                time.sleep(1.2)
+                time.sleep(3.5)
             record.finish("ok")
             return 0
     with patch.object(board_base, "chrome_session", side_effect=lambda *a, **kw: nullcontext("cdp")), \
             patch.object(board_base, "BOARD_TIME_BUDGET_SECONDS", 1), \
             patch.object(tg, "notify_failure", return_value=True) as alert:
-        started = time.monotonic()
-        # < 4 s, not < 1.8: the run's own SQLite writes took over 0.8 s on the
-        # production PC's HDD (deploy gate 2026-12-06); stopping is what matters.
-        assert Slow(None).run() == 0 and time.monotonic() - started < 4
+        assert Slow(None).run() == 0 and stopped_after[-1] < 15, stopped_after
         assert last_run()[0] == "timeout" and alert.call_count == 0
         assert Slow(None).run() == 0 and alert.call_count == 1 and "time budget" in alert.call_args.args[1]
         assert Slow(None).run() == 0 and alert.call_count == 1
-        assert Patient(None).run() == 0 and last_run()[0] == "ok"
+        with patch.object(board_base, "BOARD_TIME_BUDGET_SECONDS", 3):  # room for slow writes after the wait
+            assert Patient(None).run() == 0 and last_run()[0] == "ok"
         # Jobs are saved the moment they are scraped: a run stopped by its
         # budget keeps them (it used to lose all of them), and finish_scrape()
         # counts already-saved jobs once.
@@ -640,7 +689,7 @@ def verify(directory):
     # A completed browser/spider with failed data checks must record degraded,
     # while retaining valid partial results. Healthy empty/new runs remain ok.
     class LoggedInSession:
-        def __init__(self, **kwargs): self.action = kwargs["page_action"]
+        def __init__(self, cdp_url, **kwargs): self.action = kwargs["page_action"]
         def __enter__(self): return self
         def __exit__(self, *args): return False
         def fetch(self, *args, **kwargs): self.action(object())
@@ -650,16 +699,19 @@ def verify(directory):
         for module, cls in ((li_board, li_board.LinkedInBoard), (wu_board, wu_board.WuzzufBoard), (in_board, in_board.IndeedBoard)):
             for healthy in (False, True):
                 # Called within this iteration, so the loop variables are current.
-                def fake_scrape(selectors, cdp_url, health, on_job=None):
+                def fake_scrape(selectors, cdp_url, health, on_job=None, **_options):
                     health.check("search_fetch", True)
                     health.check("search_structure", healthy, "Simulated incomplete page")  # noqa: B023
                     items = [dict(base, source=cls.name, external_id="status-test-" + str(healthy))]  # noqa: B023
                     return {"items": items, "listings": {}, "login_redirect": False, "logged_out": False, "blocked": False}
                 with ExitStack() as case:
-                    case.enter_context(patch.object(board_base, "chrome_session", side_effect=lambda *a, **kw: nullcontext("unused")))
+                    def fake_chrome(*_args, **kwargs):
+                        assert kwargs["timeout"] == board_base.CHROME_START_TIMEOUT_SECONDS == 60, kwargs
+                        return nullcontext("unused")
+                    case.enter_context(patch.object(board_base, "chrome_session", side_effect=fake_chrome))
                     case.enter_context(patch.object(module.scraper, "scrape", side_effect=fake_scrape))
                     if cls.name != "wuzzuf":
-                        case.enter_context(patch.object(module, "StealthySession", LoggedInSession))
+                        case.enter_context(patch.object(module, "cdp_session", LoggedInSession))
                         case.enter_context(patch.object(module.login, "ensure_logged_in", return_value=True))
                     assert cls().run() == 1
                 with db.get_db() as conn:
@@ -674,12 +726,14 @@ def verify(directory):
     verify_browser_launch()
     verify_reposts()
     verify_indeed_code_relay()
+    verify_indeed_signin_error()
     verify_db_lock_waits()
     verify_direct_search()
     verify_cloudflare_fast_path()
     verify_clean_quit()
     verify_scrapling_contract_check()
     verify_naukrigulf()
+    verify_current_fixtures()
 
 
 def verify_reposts():
@@ -743,9 +797,10 @@ def verify_reposts():
             patch.object(li.asyncio, "sleep", AsyncMock()):
         asyncio.run(spider.scan_window(LinkedInApiPage([(200, body)], {"4400000002": (404, None)})))
     assert spider.listings == {"4400000001": li._wall(listed), "4400000003": li._wall(listed)}
-    # LinkedIn must never intercept requests: Playwright disables the HTTP cache
-    # on routed pages and the ~3 MB app bundle then downloads every run (Oct 9).
-    with patch.object(li, "AsyncStealthySession") as session_cls:
+    # LinkedIn must never intercept requests: patchright/Playwright disable the
+    # HTTP cache on routed pages and the ~3 MB app bundle then downloads every
+    # run (Oct 9).
+    with patch.object(li, "async_cdp_session") as session_cls:
         spider.configure_sessions(MagicMock())
         assert session_cls.call_args.kwargs["disable_resources"] is False
     for source in (ROOT / "boards/linkedin").glob("*.py"):
@@ -959,6 +1014,147 @@ def verify_indeed_code_relay():
     print("PASS Indeed code relay: code read from the mailbox first, Telegram only as fallback with the reason")
 
 
+def verify_indeed_signin_error():
+    """Indeed's own error after the email step (2026-12-11 00:03: "Something
+    went wrong") is not reported as a layout change. It is the run-health check
+    `signin_refused`: quiet once, one alert on the 2nd in a row (the monitor
+    counts it instead of sending its own), closed by a sign-in that gets past
+    the email step or a good run, a failed send retried at the next refusal."""
+    from boards.base import load_board_selectors
+    from boards.indeed import login as indeed_login
+    from core import db, pipeline_monitor, scrape_health
+
+    class Element:
+        def __init__(self, page, selector):
+            self.page, self.selector = page, selector
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return int(self.selector in self.page.present)
+
+        def click(self): pass
+        def fill(self, _value): pass
+        def type(self, *_args, **_kwargs): pass
+
+        def text_content(self):
+            return self.page.body + self.page.hidden
+
+        def inner_text(self, timeout=None):
+            self.page.timeouts.append(timeout)
+            return self.page.body
+
+        def wait_for(self, **_kwargs):
+            raise TimeoutError("code field never appears in these cases")
+
+    class SignInPage:
+        def __init__(self, body, hidden="", code_link=False):
+            self.body, self.hidden, self.timeouts = body, hidden, []
+            self.present = {"#email", "#go"} | ({"a#otp"} if code_link else set())
+
+        def locator(self, selector):
+            return Element(self, selector)
+
+        def wait_for_timeout(self, _ms): pass
+
+        def content(self):
+            return f"<html><body>{self.body}</body></html>"
+
+    markers = load_board_selectors("indeed")["login"]["signin_errors"]
+    sel = {"login": {"email": "#email", "email_submit": "#go", "code_fallback": "a#otp", "code_input": "#code",
+                     "signin_errors": markers}}
+    refused = "Email address * Something went wrong. Refresh the page and try again. Continue"
+    assert indeed_login.signin_error(refused, markers) == "Something went wrong"
+    assert indeed_login.signin_error("البريد الإلكتروني حدث خطأ ما. حدّث الصفحة", markers) == "حدث خطأ ما"
+    assert indeed_login.signin_error("Sign In | Indeed Accounts", markers) == ""
+
+    check = indeed_login.SIGNIN_CHECK
+
+    def fresh():
+        with db.get_db() as conn:
+            for table in ("scrape_health", "scrape_health_episodes"):
+                conn.execute(f"DELETE FROM {table} WHERE source='indeed' AND check_name=?", (check,))
+
+    def failing():
+        with db.get_db() as conn:
+            row = conn.execute("SELECT failing FROM scrape_health WHERE source='indeed' AND check_name=?",
+                               (check,)).fetchone()
+        return bool(row and row["failing"])
+
+    def refuse():
+        page = SignInPage(refused)
+        assert not indeed_login._do_login(page, sel)
+        assert page.timeouts == [2000], page.timeouts  # rendered text, short timeout
+
+    with patch.object(indeed_login, "INDEED_EMAIL", "user@example.com"), \
+            patch.object(indeed_login, "_land_on_signin", return_value=True), \
+            patch.object(indeed_login, "human_wait"), \
+            patch.object(indeed_login.markup, "save_snapshot", return_value="snap/login.html"), \
+            patch.object(indeed_login, "notify_failure", return_value=True) as board_alert, \
+            patch.object(scrape_health.telegram, "notify_failure", return_value=True) as alert:
+        fresh()
+        indeed_login.clear_episode_flags()
+        with db.get_db() as conn:  # the run the refusals happen in (for the monitor's view)
+            run_id = conn.execute("INSERT INTO runs (source, status, started_at, finished_at)"
+                                  " VALUES ('indeed', 'login_failed', ?, ?)", (db.now_str(), db.now_str())).lastrowid
+        refuse()
+        assert alert.call_count == 0 and failing(), alert.call_args  # one refusal: the next run just retries
+        refuse()
+        assert alert.call_count == 1 and alert.call_args.args[0] == "Indeed sign-in error", alert.call_args
+        assert "not a layout change" in alert.call_args.args[1] and alert.call_args.args[2] == "snap/login.html"
+        assert pipeline_monitor._board_alerted("indeed")  # the monitor's "2 failed runs" alert stays quiet
+        refuse()
+        assert alert.call_count == 1  # once per episode
+        indeed_login.clear_episode_flags()  # a good Indeed run closes the episode
+        assert not failing() and alert.call_count == 1
+
+        # A sign-in that gets past the email step closes it too (here the code
+        # field then never shows: that alert is the board's own, unchanged).
+        fresh()
+        refuse()
+        assert failing()
+        assert not indeed_login._do_login(SignInPage("Email address * Continue", code_link=True), sel)
+        assert not failing() and board_alert.call_args.args[0] == "Indeed code field missing", board_alert.call_args
+        refuse()
+        assert alert.call_count == 1  # a new episode starts quiet
+
+        # A failed send is retried at the next refusal, then sent only once.
+        fresh()
+        alert.return_value = False
+        refuse()
+        refuse()
+        assert alert.call_count == 2  # tried, not delivered
+        alert.return_value = True
+        refuse()
+        assert alert.call_count == 3  # retried and delivered
+        refuse()
+        assert alert.call_count == 3
+
+        # An error while recording the refusal is logged as that, not as a click failure.
+        with patch.object(indeed_login, "_report_signin", side_effect=sqlite3.OperationalError("database is locked")), \
+                patch.object(indeed_login.logger, "warning") as warn:
+            refuse()
+        messages = [str(c.args[0]) for c in warn.call_args_list]
+        assert any("recording it failed" in m for m in messages), messages
+        assert not any("Code-fallback click failed" in m for m in messages), messages
+
+        # No code link and no visible error (only a hidden template): still the
+        # layout alert, at once.
+        layout_before = board_alert.call_count
+        assert not indeed_login._do_login(SignInPage("Email address * Continue", hidden="Something went wrong"), sel)
+        assert board_alert.call_count == layout_before + 1, board_alert.call_args
+        assert board_alert.call_args.args[0] == "Indeed login layout changed", board_alert.call_args
+        assert alert.call_count == 3
+        fresh()
+        with db.get_db() as conn:
+            conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
+    indeed_login.clear_episode_flags()
+    print("PASS Indeed sign-in error: a run-health check, not a layout change; one alert per episode, "
+          "monitor stays quiet, failed sends retried")
+
+
 def verify_browser_launch():
     """CDP origin allow-list, sandbox switch, busy port, group stop, crash stderr."""
     import socket
@@ -1121,7 +1317,9 @@ def verify_first_page_and_schedule():
         began = time.monotonic()
         assert entry._run_parallel(boards) is True  # indeed exited 1
         assert time.monotonic() - began >= 0.6, "the cycle must wait for the slowest board"
-        assert max(p.started for p in spawned.values()) - min(p.started for p in spawned.values()) < 0.1
+        # Started one after another, LinkedIn (0.6 s) would finish before the
+        # next start: a spread under 0.6 s proves they all ran at once.
+        assert max(p.started for p in spawned.values()) - min(p.started for p in spawned.values()) < 0.6
         plan.update(linkedin=(30, 0), wuzzuf=(30, 0), indeed=(30, 0))
         sleeps = iter([None, SystemExit(0)])
         def interrupted_sleep(_s):
@@ -1169,13 +1367,13 @@ def verify_first_page_and_schedule():
     plan.update(linkedin=(0.2, 0), wuzzuf=(0.2, 0), indeed=(3600, 0))
     killed_groups = []
     with patch.object(entry, "_spawn_board", side_effect=spawn), patch.object(entry, "BOARD_TIME_BUDGET_SECONDS", 0), \
-            patch.object(entry, "_KILL_GRACE_SECONDS", 0.5), \
+            patch.object(entry, "_KILL_GRACE_SECONDS", 0.5), patch.object(entry, "CHROME_START_TIMEOUT_SECONDS", 0), \
             patch.object(entry.subprocess, "run", return_value=SimpleNamespace(stdout="424242\n")), \
             patch.object(entry.os, "killpg", side_effect=lambda pid, sig: killed_groups.append(pid)), \
             patch.object(entry, "report_run_checks") as alert:
         began = time.monotonic()
         entry._run_parallel(boards)
-        assert time.monotonic() - began < 5, "a stuck board must not hold the cycle"
+        assert time.monotonic() - began < 60, "a stuck board (an hour-long run) must not hold the cycle"
     assert spawned["indeed"].signals == [signal.SIGTERM] and killed_groups == [424242]
     assert not spawned["linkedin"].signals, "boards within budget are left alone"
     with entry.db.get_db() as conn:
@@ -1238,7 +1436,7 @@ def verify_person_wait():
     for cls, flag in ((indeed_board.IndeedBoard, "logged_out"), (linkedin_board.LinkedInBoard, "needs_login")):
         for waits in (True, False):
             board, record, calls = cls(), Record(), []
-            def spider(cdp, _calls=calls):
+            def spider(cdp, _calls=calls, **_options):
                 _calls.append(cdp)
                 first = len(_calls) == 1
                 return SimpleNamespace(status="ok", error=""), {
@@ -1272,13 +1470,23 @@ def verify_person_wait():
         assert pkill.call_args.args[0] == ["pkill", "-f", "chrome"]
 
     # Parent side, with real child processes that pause like a board does.
-    child = ("import sys, time\n"
+    # Event-driven, not clock-driven: the waiting child holds its pause until
+    # the test creates a release file, and the test releases it (or signals
+    # the process) only after it has SEEN the state it wants to test. Fixed
+    # sleeps raced on the production PC's busy disk (2026-12-06/11: a SIGTERM
+    # timer fired before the Indeed child had even started).
+    release = Path(tempfile.mkdtemp()) / "release"
+    child = ("import os, sys, time\n"
              f"sys.path.insert(0, {str(ROOT)!r})\n"
              "from core import board_budget\n"
-             "pause, after = float(sys.argv[1]), float(sys.argv[2])\n"
-             "if pause:\n"
+             "pause, after = sys.argv[1], float(sys.argv[2])\n"
+             "if pause == 'person':  # wait for a person: until the test releases it\n"
              "    with board_budget.paused():\n"
-             "        time.sleep(pause)\n"
+             "        while not os.path.exists(os.environ['RTJOBS_TEST_RELEASE']):\n"
+             "            time.sleep(0.05)\n"
+             "elif float(pause):\n"
+             "    with board_budget.paused():\n"
+             "        time.sleep(float(pause))\n"
              "time.sleep(after)\n")
     plans, spawned = {}, []
     def spawn(name, batch):
@@ -1289,12 +1497,12 @@ def verify_person_wait():
             pass
         pause, after = plans[name].pop(0) if len(plans[name]) > 1 else plans[name][0]
         proc = subprocess.Popen([sys.executable, "-c", child, str(pause), str(after)],
-                                env={**os.environ, board_budget.STATE_ENV: path})
+                                env={**os.environ, board_budget.STATE_ENV: path, "RTJOBS_TEST_RELEASE": str(release)})
         spawned.append((name, time.time(), proc))
         return proc
     boards = [type(name.title(), (), {"name": name, "enabled": True, "port_offset": offset})
               for offset, name in enumerate(("linkedin", "wuzzuf", "indeed"))]
-    period = 2.0
+    period = 3.0
     starts, finishes = [], []
     real_start, real_finish = entry.db.start_scrape_batch, entry.db.finish_scrape_batch
     def start_batch():
@@ -1304,6 +1512,20 @@ def verify_person_wait():
     def after_tick():  # start just after a tick so the timeline below is predictable
         while not 0.1 <= time.time() % period <= 0.3:
             time.sleep(0.02)
+    def indeed_waiting():
+        return any(name == "indeed" for name, _at, _proc in spawned) and \
+            board_budget.waiting_for_person(entry._budget_file("indeed"))
+    def when(condition, action, limit=60):
+        """Run `action` from a helper thread once `condition` holds (or after
+        `limit` seconds, so a broken run fails its assertions, never hangs)."""
+        def watch():
+            deadline = time.time() + limit
+            while not condition() and time.time() < deadline:
+                time.sleep(0.05)
+            action()
+        helper = threading.Thread(target=watch, daemon=True)
+        helper.start()
+        return helper
 
     def cycle_patches(stack, signals=False):
         stack.enter_context(patch.object(entry, "BOARDS", boards))
@@ -1319,51 +1541,60 @@ def verify_person_wait():
         return (stack.enter_context(patch.object(entry.browser, "kill_stray_chrome")),
                 stack.enter_context(patch.object(entry, "_start_next_cycle_now")))
 
-    # Indeed waits 4.5s for its code; LinkedIn and Wuzzuf take 0.1s.
-    plans.update(linkedin=[(0, 0.1)], wuzzuf=[(0, 0.1)], indeed=[(4.5, 0)])
+    # Indeed waits for its code until released; LinkedIn and Wuzzuf take 0.1s.
+    # The test releases Indeed once three cycles have started during its wait.
+    plans.update(linkedin=[(0, 0.1)], wuzzuf=[(0, 0.1)], indeed=[("person", 0)])
+    released = []
+    def release_indeed():
+        released.append(time.time()); release.touch()
     with ExitStack() as stack:
         stray, chain = cycle_patches(stack)
+        when(lambda: len(starts) >= 3 and indeed_waiting(), release_indeed)
         after_tick()
-        began = time.time()
         assert entry.main() == 0
         ended = time.time()
     names = [name for name, _at, _proc in spawned]
-    assert finishes[0] - starts[0] < period, "the first cycle must close without the waiting board"
+    assert released and finishes and finishes[0] < released[0], "the first cycle must close without the waiting board"
     assert len(starts) >= 3 and names.count("indeed") == 1, (len(starts), names)
     assert names.count("linkedin") == names.count("wuzzuf") == len(starts), "the other boards run every cycle"
-    assert all(at % period < 0.9 for at in starts[1:]), "follow-up cycles start on the scheduler's grid"
+    # On the grid, not chained: each follow-up cycle starts in the first half of
+    # a period and at least half a period after the previous one (a chained
+    # cycle would start ~0.2 s after the last one ended).
+    assert all(at % period < period / 2 for at in starts[1:]), [round(at % period, 2) for at in starts]
+    assert all(b - a >= period / 2 for a, b in zip(starts, starts[1:])), [round(b - a, 2) for a, b in zip(starts, starts[1:])]
     indeed_proc = next(proc for name, _at, proc in spawned if name == "indeed")
     assert indeed_proc.returncode == 0, "a waiting board is never killed when its cycle closes"
     port = entry.CHROME_DEBUG_PORT + 2
     assert stray.call_args_list[0].kwargs["keep_ports"] == []
     assert all(call.kwargs["keep_ports"] == [port] for call in stray.call_args_list[1:]), \
         "the waiting board's Chrome must survive the stray cleanup"
-    assert ended - began < 4.5 + period, "the process exits once the wait ends (ofelia takes over)"
+    assert ended - released[0] < period + 10, "the process exits once the wait ends (ofelia takes over)"
     assert not chain.called and not entry._detached and not entry._children
     print("PASS person wait: the cycle closes without the waiting board, later cycles keep the 3-minute grid "
           "and skip it, its Chrome is spared, the run ends signed in")
 
     # A signal while a board waits stops it too (compose would otherwise kill
-    # it without cleanup when the container stops).
+    # it without cleanup when the container stops). The signal goes out once
+    # the Indeed child is really inside its wait (never released this time).
     spawned.clear(); starts.clear(); finishes.clear()
-    plans.update(linkedin=[(0, 0.1)], wuzzuf=[(0, 0.1)], indeed=[(60, 0)])
+    release.unlink()
+    plans.update(linkedin=[(0, 0.1)], wuzzuf=[(0, 0.1)], indeed=[("person", 0)])
     previous = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
-    timer = threading.Timer(1.2, os.kill, (os.getpid(), signal.SIGTERM))
     try:
         with ExitStack() as stack:
             cycle_patches(stack, signals=True)
             after_tick()
-            timer.start()
+            when(indeed_waiting, lambda: os.kill(os.getpid(), signal.SIGTERM))
             try:
                 entry.main()
                 raise AssertionError("SIGTERM must stop the process")
             except SystemExit:
                 pass
     finally:
-        timer.cancel()
         signal.signal(signal.SIGTERM, previous[0]); signal.signal(signal.SIGINT, previous[1])
         entry._shutting_down = False
-    indeed_proc = next(proc for name, _at, proc in spawned if name == "indeed")
+    indeed_proc = next((proc for name, _at, proc in spawned if name == "indeed"), None)
+    assert indeed_proc is not None, f"the Indeed board never started: {[name for name, _at, _proc in spawned]}"
     assert indeed_proc.poll() == -signal.SIGTERM, indeed_proc.poll()
     assert not entry._detached and not entry._children
     with entry.db.get_db() as conn:
@@ -1374,7 +1605,7 @@ def verify_person_wait():
     plans.update(indeed=[(1.5, 60)])
     killed = []
     with patch.object(entry, "_spawn_board", side_effect=spawn), patch.object(entry, "BOARD_TIME_BUDGET_SECONDS", 0), \
-            patch.object(entry, "_KILL_GRACE_SECONDS", 1.0), \
+            patch.object(entry, "_KILL_GRACE_SECONDS", 1.0), patch.object(entry, "CHROME_START_TIMEOUT_SECONDS", 0), \
             patch.object(entry.subprocess, "run", return_value=SimpleNamespace(stdout="")), \
             patch.object(entry, "report_run_checks", side_effect=lambda name, checks: killed.append(time.time())):
         assert entry._run_parallel(boards[2:]) is False and "indeed" in entry._detached
@@ -1646,24 +1877,32 @@ def verify_linkedin_login():
 
 
 def verify_scrapling_contract_check():
-    """Our patches target one scrapling release; any other fails loudly."""
+    """Our patches target one scrapling release; any other fails loudly. Our
+    sessions borrow the profile's default context, with no context options."""
     import importlib.metadata
     from core import browser
     from scrapling.engines._browsers._stealth import StealthySession
     browser.verify_scrapling_contract()
-    with patch.object(importlib.metadata, "version", return_value="0.5.0"):
+    with patch.object(importlib.metadata, "version", return_value="0.4.15"):
         try:
             browser.verify_scrapling_contract()
             raise AssertionError("a different scrapling release must be refused")
         except RuntimeError as exc:
-            assert "scrapling 0.5.0 is installed" in str(exc)
-    with patch.object(StealthySession, "_initialize_context", None):
+            assert "scrapling 0.4.15 is installed" in str(exc)
+    with patch.object(StealthySession, "_detect_cloudflare", None):
         try:
             browser.verify_scrapling_contract()
             raise AssertionError("a missing internal must be refused")
         except RuntimeError as exc:
-            assert "StealthySession._initialize_context is missing" in str(exc)
-    print("PASS scrapling contract: version and every patched/called internal checked")
+            assert "StealthySession._detect_cloudflare is missing" in str(exc)
+    # Gotchas #2: a new context is isolated from the profile's cookies (every
+    # sign-in and clearance), and context options would change the fingerprint
+    # the sessions were established with. Building a session does not connect.
+    for session in (browser.cdp_session("http://127.0.0.1:1", solve_cloudflare=True),
+                    browser.async_cdp_session("http://127.0.0.1:1", timeout=60_000)):
+        assert session._config.new_context is False and session._owns_context is False
+        assert session._context_options == {}, session._context_options
+    print("PASS scrapling contract: version and every patched/called internal checked; default context only")
 
 
 def verify_clean_quit():
@@ -1699,7 +1938,7 @@ def verify_clean_quit():
     assert received and received[0]["method"] == "Browser.close", received
     started = time.monotonic()
     free = socket.socket(); free.bind(("127.0.0.1", 0)); dead_port = free.getsockname()[1]; free.close()
-    assert not browser._browser_close(dead_port, timeout=0.5) and time.monotonic() - started < 1.5
+    assert not browser._browser_close(dead_port, timeout=0.5) and time.monotonic() - started < 5  # bounded, not 30 s
     print("PASS clean Chrome quit: Browser.close over CDP (stdlib WebSocket), falls back to signals when unreachable")
 def verify_naukrigulf():
     """NaukriGulf: jobs from the search API response the page receives
@@ -1808,8 +2047,8 @@ def verify_naukrigulf():
 
 
 def verify_cloudflare_fast_path():
-    """scrapling's solver waits up to 5s for network idle BEFORE looking for a
-    challenge; with the fast path a page without one skips it entirely."""
+    """scrapling's solver looks for a challenge for up to 5s before it gives
+    up; with the fast path a page without one skips it after two looks."""
     import asyncio
     from core.browser import install_cloudflare_fast_path
     from scrapling.engines._browsers._stealth import AsyncStealthySession, StealthySession
@@ -1820,6 +2059,7 @@ def verify_cloudflare_fast_path():
         def __init__(self, contents): self.contents, self.calls = list(contents), []
         def content(self): return self.contents.pop(0) if len(self.contents) > 1 else self.contents[0]
         def wait_for_timeout(self, ms): self.calls.append(("timeout", ms))
+        def frame(self, url=None): return None
     class AsyncPage(SyncPage):
         async def content(self): return SyncPage.content(self)
         async def wait_for_timeout(self, ms): self.calls.append(("timeout", ms))
@@ -1829,29 +2069,39 @@ def verify_cloudflare_fast_path():
         else:
             def idle(page, timeout=None): page.calls.append("networkidle")
         return SimpleNamespace(_detect_cloudflare=StealthySession._detect_cloudflare, _wait_for_networkidle=idle)
+    def solver_ran(page):
+        """The fast path waits only 1000 ms (its second look); the real
+        solver polls in 100 ms steps."""
+        return any(call != ("timeout", 1000) for call in page.calls)
     page = SyncPage([clean])
     assert StealthySession._cloudflare_solver(fake_session(), page) is None
-    assert page.calls == [("timeout", 1000)], "no challenge: two looks, no 5s network-idle wait"
-    page = SyncPage([challenge, clean])  # the real solver then finds it cleared
+    assert page.calls == [("timeout", 1000)], "no challenge: two looks, not the solver's 5s of polling"
+    page = SyncPage([challenge, clean])  # the real solver then finds none
     StealthySession._cloudflare_solver(fake_session(), page)
-    assert "networkidle" in page.calls, "a challenge goes to the real solver"
+    assert solver_ran(page), "a challenge goes to the real solver"
     page = AsyncPage([clean])
     assert asyncio.run(AsyncStealthySession._cloudflare_solver(fake_session(True), page)) is None
-    assert "networkidle" not in page.calls
+    assert not solver_ran(page)
     page = AsyncPage([clean, challenge, clean])  # appears right after DOMContentLoaded
     asyncio.run(AsyncStealthySession._cloudflare_solver(fake_session(True), page))
-    assert "networkidle" in page.calls, "the second look catches a late challenge"
+    assert solver_ran(page), "the second look catches a late challenge"
     class Broken(AsyncPage):
         async def content(self): raise RuntimeError("target closed")
-    page = Broken([clean])
+    page, reached = Broken([clean]), False
     try:
         asyncio.run(AsyncStealthySession._cloudflare_solver(fake_session(True), page))
     except RuntimeError:
-        pass
-    assert "networkidle" in page.calls, "unreadable page: let the real solver decide"
+        reached = True  # the fast path's own looks swallow it: the real solver raised
+    assert reached, "unreadable page: let the real solver decide"
     # Through the real solver's click path: its untimed post-click idle wait
-    # (the page default: 120s on Indeed) is capped; the 5s one is unchanged.
+    # (the page default: 120s on Indeed) is capped.
     from core.browser import _CF_CLICK_IDLE_MS
+    class Handle:
+        def bounding_box(self): return {"x": 0, "y": 0}
+        def dispose(self): pass
+    class AsyncHandle:
+        async def bounding_box(self): return {"x": 0, "y": 0}
+        async def dispose(self): pass
     class ClickPage(SyncPage):
         """A managed challenge that clears once the checkbox is clicked."""
         def __init__(self):
@@ -1859,15 +2109,14 @@ def verify_cloudflare_fast_path():
             self.mouse, self.idle = self, []
         def content(self): return clean if "click" in self.calls else challenge
         def click(self, x, y, **_kw): self.calls.append("click")
-        def frame(self, url=None): return None
-        def locator(self, _selector): return SimpleNamespace(last=SimpleNamespace(bounding_box=lambda: {"x": 0, "y": 0}))
+        def locator(self, _selector): return SimpleNamespace(last=SimpleNamespace(element_handles=lambda: [Handle()]))
     class AsyncClickPage(ClickPage):
         async def content(self): return ClickPage.content(self)
         async def wait_for_timeout(self, ms): self.calls.append(("timeout", ms))
         async def click(self, x, y, **_kw): self.calls.append("click")
         def locator(self, _selector):
-            async def box(): return {"x": 0, "y": 0}
-            return SimpleNamespace(last=SimpleNamespace(bounding_box=box))
+            async def handles(): return [AsyncHandle()]
+            return SimpleNamespace(last=SimpleNamespace(element_handles=handles))
     def click_session(asynchronous=False):
         if asynchronous:
             async def idle(page, timeout=None): page.idle.append(timeout)
@@ -1879,10 +2128,10 @@ def verify_cloudflare_fast_path():
                                _challenge_cleared=StealthySession._challenge_cleared, _wait_for_page_stability=stable)
     page = ClickPage()
     assert StealthySession._cloudflare_solver(click_session(), page) is None and "click" in page.calls
-    assert page.idle == [5000, _CF_CLICK_IDLE_MS], page.idle
+    assert page.idle == [_CF_CLICK_IDLE_MS], page.idle
     page = AsyncClickPage()
     assert asyncio.run(AsyncStealthySession._cloudflare_solver(click_session(True), page)) is None
-    assert "click" in page.calls and page.idle == [5000, _CF_CLICK_IDLE_MS], page.idle
+    assert "click" in page.calls and page.idle == [_CF_CLICK_IDLE_MS], page.idle
     print("PASS Cloudflare fast path: solver only for real challenges (two looks), retries untouched, post-click idle wait capped")
 
 
@@ -1946,29 +2195,80 @@ def verify_direct_search():
         assert reset.call_count == 0
     # Indeed: one search load per run; the login check only after a logged-out landing.
     import boards.indeed as in_board
-    def indeed_with(results, login_ok=True):
+    def indeed_with(results, login_ok=True, person=False):
         board = in_board.IndeedBoard()
         queue = list(results)
-        board._spider = lambda cdp: (calls.append("spider"), (SimpleNamespace(status="ok", error=""), queue.pop(0)))[1]
-        board._login_check = lambda cdp: (calls.append("login"), login_ok)[1]
+
+        def spider(cdp, keep_signin_cards=True):
+            calls.append(f"spider keep={keep_signin_cards}")
+            return Health(), queue.pop(0)
+
+        def login_check(cdp, url=in_board.INDEED_SEARCH_URL):
+            calls.append(f"login {url}")
+            board.waited_for_person = lambda: person
+            return login_ok
+        board._spider, board._login_check = spider, login_check
+        board.finish_scrape = lambda record, health, items, listings=None: (
+            saved.extend(items), record.finish(health.status), len(items))[2]
         return board
-    fine = {"items": [], "listings": {}, "logged_out": False, "blocked": False}
+
+    class Health(SimpleNamespace):
+        def __init__(self):
+            super().__init__(checks={})
+        def check(self, name, good, detail=""):
+            self.checks[name] = (good, detail)
+        @property
+        def status(self):
+            return "ok" if all(good for good, _ in self.checks.values()) else "degraded"
+    saved = []
+    fine = {"items": [], "listings": {}, "logged_out": False, "blocked": False, "signin_jobs": [], "signin_url": ""}
     out = dict(fine, logged_out=True)
+    search = in_board.INDEED_SEARCH_URL
     with patch.object(in_board.login, "clear_episode_flags") as cleared, \
-            patch.object(in_board.login, "mark_logged_out") as expired:
+            patch.object(in_board.login, "mark_logged_out") as expired, \
+            patch.object(in_board.login, "can_sign_in", return_value=True):
         calls.clear(); record = Record()
         indeed_with([fine]).scrape("cdp", record)
-        assert calls == ["spider"] and record.status == "ok" and cleared.call_count == 1
+        assert calls == ["spider keep=False"] and record.status == "ok" and cleared.call_count == 1
         calls.clear(); record = Record()
         indeed_with([out, fine]).scrape("cdp", record)
-        assert calls == ["spider", "login", "spider"] and record.status == "ok"
+        assert calls == ["spider keep=False", f"login {search}", "spider keep=True"] and record.status == "ok"
         calls.clear(); record = Record()
         indeed_with([out], login_ok=False).scrape("cdp", record)
-        assert calls == ["spider", "login"] and record.status == "login_failed"
+        assert calls == ["spider keep=False", f"login {search}"] and record.status == "login_failed"
         calls.clear(); record = Record()
         indeed_with([out, out]).scrape("cdp", record)
         assert record.status == "session_expired" and expired.call_count == 1
-    print("PASS LinkedIn/Indeed straight to search: session proven on the search page; login check only when signed out")
+
+        # Job pages sent to sign-in while the search page loaded (the first sign
+        # of a dropped session): sign in from such a page, then read them.
+        def held():
+            card = {"external_id": "abc", "description": "snippet", "extra": {"description_source": "search_snippet"}}
+            return dict(fine, signin_jobs=[card], signin_url="https://eg.indeed.com/viewjob?jk=abc")
+        read = dict(fine, items=[{"external_id": "abc", "description": "full text", "extra": {}}])
+        calls.clear(); saved.clear(); cleared.reset_mock(); record = Record()
+        indeed_with([held(), read]).scrape("cdp", record)
+        assert calls == ["spider keep=False", "login https://eg.indeed.com/viewjob?jk=abc", "spider keep=True"], calls
+        assert [job["description"] for job in saved] == ["full text"] and record.status == "ok" and cleared.call_count == 1
+        # A failed sign-in keeps the cards (never lose a job), marked unavailable; the run is degraded.
+        calls.clear(); saved.clear(); record = Record()
+        indeed_with([held()], login_ok=False).scrape("cdp", record)
+        assert calls == ["spider keep=False", "login https://eg.indeed.com/viewjob?jk=abc"]
+        assert [(job["description"], job["extra"]["detail_status"]) for job in saved] == [("snippet", "unavailable")]
+        assert record.status == "degraded"
+        # Signed in after waiting for a person: the cycle closed without us, so
+        # nothing is saved; the cards are still new next cycle.
+        calls.clear(); saved.clear(); record = Record()
+        indeed_with([held()], person=True).scrape("cdp", record)
+        assert record.status == "signed_in" and not saved and len(calls) == 2
+    # No sign-in possible now (cooldown or no address): the spider keeps the cards itself.
+    with patch.object(in_board.login, "can_sign_in", return_value=False), \
+            patch.object(in_board.login, "clear_episode_flags"):
+        calls.clear(); record = Record()
+        indeed_with([fine]).scrape("cdp", record)
+        assert calls == ["spider keep=True"]
+    print("PASS LinkedIn/Indeed straight to search: session proven on the search page; login check only when signed out; "
+          "Indeed job pages sent to sign-in are read after signing in (cards kept if it fails)")
 
 
 def verify_browser_recovery():
@@ -2181,6 +2481,75 @@ def verify_browser_recovery():
     with patch.object(asyncio, "sleep", new=AsyncMock()):
         asyncio.run(scenarios())
     print("PASS network/HTTP diagnostics; LinkedIn API window: complete paging, repost listings, shape/filter/completeness guardrails, access stops, retries, record identity, card fallback, per-run cap")
+
+
+def verify_current_fixtures():
+    """Today's pages (markup/<site>/current_*, scripts/capture_fixtures.py) still
+    parse completely. Structural checks only, so a refresh needs no test edits;
+    `capture_fixtures.py check` proved the trimmed files parse like the raw pages."""
+    import re
+    from datetime import date
+    from boards.base import load_board_selectors
+    from boards.indeed import scraper as ind
+    from boards.linkedin import scraper as li
+    from boards.naukrigulf import scraper as ng
+    from boards.wuzzuf import scraper as wu
+    meta = json.loads((ROOT / "markup/current_fixtures.json").read_text())
+    stamp = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+
+    def complete(jobs, board, fields=("external_id", "title", "link", "posted_at", "description")):
+        for job in jobs:
+            for field in fields:
+                assert job.get(field), (board, field, job.get("external_id"))
+            assert stamp.match(job["posted_at"]), (board, job["posted_at"])
+
+    html = (ROOT / "markup/wuzzuf/current_search.html").read_text(encoding="utf-8")
+    entities = wu._extract_state(html)
+    jobs, _ = wu._extract_jobs(html, load_board_selectors("wuzzuf"), set(), entities)
+    assert len(jobs) == len(entities) >= 10, (len(jobs), len(entities))
+    complete(jobs, "wuzzuf")
+    assert all(job["company"] and job["extra"].get("career_level") for job in jobs)
+
+    body = json.loads((ROOT / "markup/naukrigulf/current_search.json").read_text())
+    jobs, stats = ng._extract_jobs(body, set(), load_board_selectors("naukrigulf")["search"]["job_link_base"])
+    assert len(jobs) == stats["entries"] >= 10 and not stats["no_id"] and not stats["no_date"], stats
+    assert stats["total"] >= stats["entries"], stats
+    complete(jobs, "naukrigulf")
+
+    jobs, _seen, missing = ind._extract_jobs((ROOT / "markup/indeed/current_search.html").read_text(encoding="utf-8"), set())
+    assert len(jobs) >= 10 and not missing, (len(jobs), missing)
+    # Signed-in search cards carry an empty snippet (2026-12): the detail page
+    # supplies the description.
+    complete(jobs, "indeed", ("external_id", "title", "link", "posted_at"))
+    # createDate, not the midnight-normalized pubDate.
+    assert any(not job["posted_at"].endswith("00:00") for job in jobs)
+    for path in sorted((ROOT / "markup/indeed").glob("current_detail_*.html")):
+        page = path.read_text(encoding="utf-8")
+        key = re.search(r"key ([0-9a-f]{16})", page).group(1)
+        description, extra = ind._extract_detail(page, key)
+        assert len(description) > 200 and extra.get("location"), (path.name, len(description), extra)
+        # Identity: the page's own URL names the job (preloadedVJData is null since 2026-12).
+        assert ind._extract_detail(page, "0" * 16) == ("", {}), path.name
+
+    cards = li._parse_cards(json.loads((ROOT / "markup/linkedin/current_cards.json").read_text()))
+    assert cards["ids"] and not cards["unidentified"], cards["outlines"]
+    assert all(cards["cards"][job_id].get("listed_ms") and cards["cards"][job_id].get("title")
+               for job_id in cards["ids"])
+    if cards["total"] <= 25:  # one page holds the whole window
+        assert cards["total"] == len(cards["ids"]) + cards["notices"], cards
+    for path in sorted((ROOT / "markup/linkedin").glob("current_posting_*.key.json")):
+        key = json.loads(path.read_text())["key"]
+        body = json.loads(path.with_name(path.name.replace(".key.json", ".json")).read_text())
+        job, problem = li._job_from_posting(body, key, {})
+        assert job and not problem, (path.name, problem)
+        complete([job], "linkedin")
+        assert job["company"] and job["extra"].get("linkedin_state"), job["extra"]
+        assert li._job_from_posting(body, "1", {})[0] is None  # identity: the record must be the requested job
+
+    age = (date.today() - date.fromisoformat(meta["captured_at_utc"][:10])).days
+    note = f" NOTE: {age} days old, refresh with scripts/capture_fixtures.sh" if age > 180 else ""
+    print(f"PASS current fixtures ({meta['captured_at_utc'][:10]}): Wuzzuf/NaukriGulf/Indeed/LinkedIn pages "
+          f"of today parse completely{note}")
 
 
 if __name__ == "__main__":

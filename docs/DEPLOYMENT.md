@@ -552,3 +552,112 @@ writes still hold the lock up to ~6 s and the monitor once 24.9 s (11:51Z):
 single small commits waiting on the disk's flush, harmless now (300 s wait).
 The monitor writes each of its ~20 checks in its own transaction every minute
 (AGENTS.md Backlog).
+
+## 2026-12-11 03:58 Cairo: event-based tests, fresh fixtures, Indeed sign-in refusal (`314fe99`)
+Merges `tests/timing-and-fixtures` (`1faf19b`) and PR #3 `indeed/signin-error-alert`
+(`fafa864`, `69e05b6`). Why: the gate failed twice on 2026-12-06 on timing tests
+with no bug (the PC's busy HDD); the parser fixtures dated from Oct 2026.
+
+- Tests wait on events, not the clock; the gate runs the suite with `/tmp` on
+  tmpfs (AGENTS.md "Offline testing").
+- `markup/*/current_*`: today's pages from `scripts/capture_fixtures.sh` (run on
+  the PC at 03:38 on profile copies, no sign-in, no Telegram; raw captures
+  deleted after `capture_fixtures.py check` passed). What the capture showed:
+  Indeed job pages now carry an empty `preloadedVJData` (the job sits in
+  `window.__APOLLO_STATE__`); descriptions still come from the JSON-LD fallback,
+  but the job-key identity check no longer runs there. Signed-in Indeed search
+  cards carry an empty snippet.
+- Indeed's own "Something went wrong" after the e-mail step is a run-health
+  check (`signin_refused`), one alert per episode, not a layout-change alert.
+
+`scripts/deploy.sh` on the PC, first run: gate passed (51 checks in 2 min,
+scrapling contract, Chrome 151.0.7922.108), switched 03:58:51, verified
+04:00:20 (all four boards ok/ok). Image
+`rtjobs-scraper:production-314fe99-20261211-0356`; rollback target
+`rtjobs-scraper:rollback-20261211-0356` (= 2c4a132). Schema unchanged.
+
+## 2026-12-11 14:46 Cairo: Indeed job pages sent to sign-in (`b439261`)
+Merges `indeed/job-page-signin` (`2422a3f`). Why: Indeed jobs whose job page went
+to `secure.indeed.com/auth` (from=bot-detection-anonymous) while the search page
+still loaded were saved with only their search snippet: 13% of Indeed jobs
+Dec 6-10, 31% Dec 1-10. The board now signs in from such a page and reads them
+(INDEED.md "Job pages sent to sign-in"). Also: the job-page identity check uses
+the page's own URL (preloadedVJData has been null since 2026-12), and
+`_initialData` is no longer parsed where `_rootProps` exists (a warning on every
+job page).
+
+`scripts/deploy.sh` on the PC, first run: gate passed (51 checks, scrapling
+contract, Chrome 151.0.7922.108), switched 14:46:46, verified 14:48:34 (all four
+boards ok/ok). Image `rtjobs-scraper:production-b439261-20261211-1441`; rollback
+target `rtjobs-scraper:rollback-20261211-1441` (= 314fe99). Schema unchanged.
+Check after a few days: Indeed `detail_status: unavailable` per day.
+
+## 2026-12-11 16:27 Cairo: Chrome 159, Python 3.14, scrapling[fetchers] (`a3e9708`)
+Merges `deps/chrome-159-fetchers`. Why: production's Chrome 151 was built Aug 6,
+eight releases (four months of security fixes) behind stable 159, and showed sites
+an outdated browser; Python 3.13 was at the end of its bug-fix period while the dev
+venv runs 3.14; `scrapling[all]` installed an MCP server and IPython stack nothing
+imports. Every other package version is unchanged (scrapling 0.4.15, Playwright and
+Patchright 1.63; the scrapling 0.5 migration is a separate branch).
+
+- Base `rtjobs-chrome-base:159.0.8154.58` (`scripts/build_chrome_base.sh --upgrade`,
+  10 min on the PC) on `python:3.14.11-slim@sha256:4f5e968f...`.
+- `requirements.lock` = pip freeze of the new image: 68 -> 26 packages,
+  site-packages 459 -> 360 MB (image 2.06 -> 2.02 GB: Chrome 159 is bigger).
+- Before production: `deploy.sh --dry-run` in a worktree (51 checks on Python 3.14,
+  contract ok, Chrome 159), then each board's spider once on profile COPIES with the
+  candidate (`scripts/capture_fixtures.sh rtjobs-scraper:candidate-b08b326`): Wuzzuf
+  15 jobs, NaukriGulf 30, Indeed 2 real job pages, LinkedIn signed in with 2
+  postings; no warnings. Raw captures deleted.
+- Profiles backed up right before the switch (Chrome 159 rewrites the profiles; Chrome
+  151 may refuse or partly reset a profile written by a newer Chrome):
+  `~/rtjobs-profile-backup-chrome151-20261211-1622/<volume>.tar` (caches excluded,
+  1.4 GB, mode 700). After a rollback to Chrome 151, with no cycle running, restore
+  each volume:
+  `docker run --rm -v rtjobs_<volume>:/dst -v <backup>:/src:ro --entrypoint sh rtjobs-scraper -c 'find /dst -mindepth 1 -delete && tar -C /dst -xf /src/<volume>.tar'`
+  (sessions fall back to 16:22; LinkedIn/Indeed may then need one sign-in). Delete
+  the backup once Chrome 159 has run for a few days.
+
+`scripts/deploy.sh` on the PC, first run: gate passed (51 checks, scrapling contract,
+Chrome 159.0.8154.58), switched 16:27:33, verified 16:30:21 (all four boards ok/ok).
+Image `rtjobs-scraper:production-a3e9708-20261211-1623`; rollback target
+`rtjobs-scraper:rollback-20261211-1623` (= b439261, Chrome 151). Workers, monitor and
+scraper all run Python 3.14.11; no worker errors after the switch. Schema unchanged.
+
+## 2026-12-11 20:37 Cairo: scrapling 0.5.3, Chrome start limit 60 s (`8fa4842`)
+Merges `deps/scrapling-0.5`. Why: scrapling 0.4.x gets no more releases, and our biggest
+patch replaced scrapling's own `start()` to attach to the profile's default context.
+0.5.1 made that an option (`RemoteSession(cdp_url, new_context=False)`, borrows
+`browser.contexts[0]`, applies no context options): `core.browser.cdp_session` /
+`async_cdp_session` build every board session with it, and the patch is gone. Scrapling
+0.5 drives Chrome through patchright 1.64.4 (`page.evaluate` in an isolated world by
+default; LinkedIn's in-page API fetch works there). Kept: the Cloudflare fast path
+(0.5.3 still polls up to 5 s for a challenge on every page) and the 10 s post-click
+idle cap (still untimed in 0.5.3 although upstream #524 was closed).
+`requirements.lock`: newest release of everything (29 packages; new: playwright-blocker,
+netaddr, frostwork via w3lib 2.6).
+
+Also: Chrome may take `CHROME_START_TIMEOUT_SECONDS` (60, was 30) to open its DevTools
+endpoint. On the PC's shared HDD a third of cycles start Chrome slowly (all boards at
+once, many 20-30 s, since the move); 22 runs failed "Chrome CDP endpoint never came up"
+on 2026-12-11, 10 of them 17:00-18:00 just before a power cut. The parent's outside kill
+limit is now budget + start limit + 60 s grace (`main._child_limit`).
+
+Before production: local suite and `deploy.sh --dry-run` on the PC (51 checks, contract,
+Chrome 159), image `pip freeze` == lock, each board's spider once on profile COPIES
+(`scripts/capture_fixtures.sh rtjobs-scraper:candidate-c47f93b`): Wuzzuf 15, NaukriGulf 30,
+Indeed 2 job pages, LinkedIn signed in + 2 postings, no warnings (one Indeed run took 80 s,
+a rerun 16 s). Raw captures deleted.
+
+The first deploy attempt stopped before the build: the PC could not reach github.com for
+~2 min (`git pull`); production untouched. `scripts/deploy.sh` second run: gate passed
+(51 checks, scrapling contract, Chrome 159.0.8154.58), switched 20:37:50, verified 20:39:23
+(all four boards ok/ok). Image `rtjobs-scraper:production-8fa4842-20261211-2035`; rollback
+target `rtjobs-scraper:rollback-20261211-2035` (= a3e9708, scrapling 0.4.15, same Chrome
+159: no profile restore needed). Schema unchanged.
+
+Same day: power cut ~18:00-19:20 Cairo (PC off; journal ends 18:00:03 without a shutdown).
+Database `quick_check` ok; containers and the schedule came back by themselves (first
+cycle 19:22). Nothing lost: LinkedIn's first run read back to 18:00 (23 jobs); the other
+boards found 0-3 new cards on their first page. Two runs stay `running` (cut mid-run).
+
